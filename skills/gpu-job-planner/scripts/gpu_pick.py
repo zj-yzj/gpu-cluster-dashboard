@@ -135,15 +135,18 @@ def from_dashboard(api, timeout=6):
         if not nd.get("online"):
             continue
         for g in nd.get("gpus") or []:
-            total = g.get("memTotal") or 0
-            used = g.get("memUsed") or 0
+            total, used, util = (g.get(k) for k in ("memTotal", "memUsed", "util"))
+            if not all(type(v) in (int, float) for v in (total, used, util)):
+                continue
+            if not (total > 0 and 0 <= used <= total and 0 <= util <= 100):
+                continue
             cards.append({
                 "node": node,
                 "index": g.get("index"),
                 "model": nd.get("gpuModel") or meta.get("gpuModel") or "",
                 "free_mb": max(0, total - used),
                 "total_mb": total,
-                "util": g.get("util") or 0,
+                "util": util,
                 "occupants": [u.get("user") for u in (g.get("users") or [])],
                 "stalled": bool(g.get("stalled")),
             })

@@ -182,19 +182,31 @@ function deriveTask(args) {
 }
 
 // -------- per-GPU utilisation history: powers the sparkline and "stalled" ----
+const pollMs = Math.max(1000, Number(config.pollIntervalMs) || 5000);
+const hardMs = Math.max(1000, Number(config.sshHardTimeoutMs) || 60000);
+const staleMs = hardMs + pollMs + 5000;
+
+function snapshot(now = Date.now()) {
+  return Object.fromEntries(Object.entries(cache.nodes).map(([name, n]) =>
+    [name, n.online && !DEMO && now - n.updatedAt > staleMs
+      ? { online: false, updatedAt: n.updatedAt, gpuModel: n.gpuModel, reasonCode: 'stale' }
+      : n]));
+}
+
 const utilHist = {}; // "node:index" -> recent utilisation samples
 const HIST_LEN = 36; // sliding window (~3 min at a 5 s poll)
 function trackIdle(node, gpus) {
-  const stepSec = Math.max(2, Math.round(config.pollIntervalMs / 1000));
+  const now = Date.now();
   for (const g of gpus) {
     const k = node + ':' + g.index;
     const arr = utilHist[k] || (utilHist[k] = []);
-    arr.push(g.util);
+    if (!cache.nodes[node]?.online || now - arr.at(-1)?.time > staleMs) arr.length = 0;
+    arr.push({ time: now, util: g.util });
     if (arr.length > HIST_LEN) arr.shift();
     let streak = 0;
-    for (let i = arr.length - 1; i >= 0; i--) { if (arr[i] === 0) streak++; else break; }
-    g.idleSecs = streak * stepSec;
-    g.hist = arr.slice();
+    for (let i = arr.length - 1; i >= 0; i--) { if (arr[i].util === 0) streak++; else break; }
+    g.idleSecs = streak ? Math.floor((now - arr[arr.length - streak].time) / 1000) : 0;
+    g.hist = arr.map(sample => sample.util);
     // Holding >2 GB of VRAM at exactly 0% for the whole window: a compute job
     // that is almost certainly hung, not one that is between steps.
     g.stalled = !g.idle && g.memUsed > 2048 && streak >= HIST_LEN && g.top && g.top.kind === 'compute';
@@ -212,8 +224,11 @@ function parseCollect(out) {
   }
   const gpus = (sec.GPUS || []).map((l) => {
     const p = l.split(',').map((s) => s.trim());
+    if (p.length < 6 || p.slice(0, 4).some(v => !/^\d+$/.test(v)) ||
+        +p[1] > 100 || !+p[3] || +p[2] > +p[3] || !p[4]) return null;
     return { index: +p[0], util: +p[1], memUsed: +p[2], memTotal: +p[3], uuid: p[4], name: p.slice(5).join(',').trim(), _users: {} };
   });
+  if (!gpus.length || gpus.includes(null)) return null;
   const byIndex = {}, uuidToIndex = {};
   for (const g of gpus) { byIndex[g.index] = g; uuidToIndex[g.uuid] = g.index; }
   const pidInfo = {};
@@ -258,7 +273,7 @@ function buildLoopScript() {
   const lines = [
     "C='" + b64 + "'",
     'O="-o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=8"',
-    'T="timeout 60"; command -v timeout >/dev/null 2>&1 || T=""',
+    `T="timeout ${hardMs / 1000}"; command -v timeout >/dev/null 2>&1 || T=""`,
     'LK=/tmp/.gpudash.lock',
   ];
   for (const n of config.nodes) {
@@ -269,7 +284,7 @@ function buildLoopScript() {
       '(while true; do',
       '  out=$($T ssh $O -p ' + port + ' ' + target + ' "echo $C | base64 -d | bash" 2>/dev/null)',
       "  { flock 9; printf '@@@NODE " + n.name + "\\n%s\\n@@@ENDNODE\\n' \"$out\"; } 9>$LK",
-      '  sleep 3',
+      `  sleep ${pollMs / 1000}`,
       'done) &',
     );
   }
@@ -289,10 +304,14 @@ function parseNodeBlock(block) {
     cache.nodes[name] = { online: false, gpuModel: cfg.gpuModel, reasonCode: 'collect_timeout' };
   } else {
     const parsed = parseCollect(out);
-    trackIdle(name, parsed.gpus);
-    cache.nodes[name] = { online: true, gpuModel: cfg.gpuModel, ...parsed };
+    if (parsed) {
+      trackIdle(name, parsed.gpus);
+      cache.nodes[name] = { online: true, gpuModel: cfg.gpuModel, ...parsed };
+    } else {
+      cache.nodes[name] = { online: false, gpuModel: cfg.gpuModel, reasonCode: 'invalid_gpu_data' };
+    }
   }
-  cache.updatedAt = Date.now();
+  cache.nodes[name].updatedAt = cache.updatedAt = Date.now();
   lastFrameAt = Date.now(); // any node reporting means the pipe is alive
 }
 
@@ -344,7 +363,7 @@ function startCollector() {
 async function supervisor() {
   try { await checkLinks(); } catch (e) {}
   const routeChanged = cache.route && cache.route.key !== lastRouteKey;
-  const stale = Date.now() - lastFrameAt > 40000;
+  const stale = Date.now() - lastFrameAt > Math.max(40000, staleMs);
   const dead = !collectorProc;
   const cooled = Date.now() - lastSpawnAt > 12000; // give a fresh pipe time to produce a frame
   if ((dead || stale || routeChanged) && cooled) {
@@ -600,7 +619,7 @@ const server = http.createServer(async (req, res) => {
       nodeList: config.nodes.map((n) => ({ name: n.name, gpuModel: n.gpuModel || '', gpuCount: n.gpuCount || 0 })),
       route: cache.route ? { key: cache.route.key, label: cache.route.label || null } : null,
       links: cache.links,
-      nodes: cache.nodes,
+      nodes: snapshot(),
       updatedAt: cache.updatedAt,
     });
     if (p === '/api/local') return json(res, Object.assign({ role: config.role, peerName: config.peerName || '', peerConfigured: PEER_CONFIGURED, demo: DEMO }, myMetrics || {}));
